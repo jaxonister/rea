@@ -3,7 +3,12 @@ import { fileURLToPath } from "node:url";
 
 import { z } from "zod";
 
+import { withParsedStdout, type CliResult } from "./cliResult.js";
 import { waitForExit } from "../process/processFixture.js";
+import {
+  completeEvidenceCliArguments,
+  type TestDelivery,
+} from "../completeEvidenceByDefault.js";
 import {
   createCliSessionFrameReader,
   encodeCliSessionFrame,
@@ -13,9 +18,7 @@ const workerPath = fileURLToPath(
   new URL("./cliCommandSessionWorker.mjs", import.meta.url),
 );
 const SHUTDOWN_GRACE_MS = 1_000;
-/** Restart after this many commands so one file cannot retain every heap. */
 const COMMAND_REUSE_LIMIT = 32;
-/** Restart when the worker reports a resident set at least this large. */
 const RESIDENT_REUSE_LIMIT_BYTES = 1024 * 1024 * 1024;
 
 const responseSchema = z.object({
@@ -29,26 +32,15 @@ const responseSchema = z.object({
   fatal: z.boolean().optional(),
 });
 
-/** One compiled CLI command sent to the shared process. */
 export interface CliCommandRequest {
   readonly arguments: readonly string[];
   readonly cwd: string;
   readonly environment: Readonly<Record<string, string>>;
+  readonly delivery?: TestDelivery;
 }
 
-/** Captured result from one shared CLI command. */
-export interface CliCommandResult {
-  readonly exitCode: number | null;
-  readonly signal: NodeJS.Signals | null;
-  readonly stdout: string;
-  readonly stderr: string;
-  readonly json: unknown | undefined;
-}
-
-/** File-scoped compiled CLI process. */
 export interface CliCommandSession {
-  run(request: CliCommandRequest): Promise<CliCommandResult>;
-  /** PID of the live process, when one is running. */
+  run(request: CliCommandRequest): Promise<CliResult>;
   processId(): number | undefined;
   close(): Promise<void>;
 }
@@ -57,16 +49,23 @@ interface CliCommandSessionDependencies {
   readonly spawnWorker?: (
     environment: Readonly<Record<string, string>>,
   ) => ChildProcessWithoutNullStreams;
-  /** Commands served by one process before the next command starts a new one. */
   readonly commandLimit?: number;
-  /** Resident-set bytes, reported by the worker, that start a new process. */
   readonly residentLimitBytes?: number;
+  readonly startTimeoutMs?: number;
+  readonly requestTimeoutMs?: number;
+  readonly shutdownGraceMs?: number;
 }
 
 interface PendingCommand {
   readonly id: number;
-  readonly resolve: (result: CliCommandResult) => void;
+  readonly resolve: (result: CliResult) => void;
   readonly reject: (error: unknown) => void;
+  readonly timer: ReturnType<typeof setTimeout> | undefined;
+}
+
+interface RetiredWorker {
+  readonly child: ChildProcessWithoutNullStreams;
+  attempt: Promise<void> | undefined;
 }
 
 type SessionResponse = z.infer<typeof responseSchema>;
@@ -78,22 +77,17 @@ const positiveLimit = (value: number | undefined, fallback: number): number =>
     ? value
     : fallback;
 
+const selectedTimeout = (value: number | undefined): number | undefined =>
+  value !== undefined && Number.isSafeInteger(value) && value > 0
+    ? value
+    : undefined;
+
 const envKey = (environment: Readonly<Record<string, string>>): string =>
   JSON.stringify(
     Object.keys(environment)
       .sort()
       .map((key) => [key, environment[key]]),
   );
-
-const parseCliStdout = (stdout: string): unknown | undefined => {
-  const document = stdout.trim();
-  if (document.length === 0) return undefined;
-  try {
-    return JSON.parse(document) as unknown;
-  } catch {
-    return undefined;
-  }
-};
 
 const signalChild = (
   child: ChildProcessWithoutNullStreams,
@@ -108,27 +102,34 @@ const signalChild = (
   }
 };
 
-const stopChild = async (
+export const stopOwnedChildProcess = async (
   child: ChildProcessWithoutNullStreams,
+  graceMs: number,
+  label = "shared CLI process",
 ): Promise<void> => {
   if (child.exitCode !== null || child.signalCode !== null) return;
+  if (!child.stdin.writableEnded) child.stdin.end();
+  if (await waitForExit(child, graceMs)) return;
   signalChild(child, "SIGTERM");
-  if (await waitForExit(child, SHUTDOWN_GRACE_MS)) return;
+  if (await waitForExit(child, graceMs)) return;
   if (child.exitCode !== null || child.signalCode !== null) return;
   signalChild(child, "SIGKILL");
-  if (await waitForExit(child, SHUTDOWN_GRACE_MS)) return;
-  throw new Error(
-    `shared CLI process ${String(child.pid)} did not exit after SIGKILL`,
-  );
+  if (await waitForExit(child, graceMs)) return;
+  throw new Error(`${label} ${String(child.pid)} did not exit after SIGKILL`);
 };
 
-const commandResult = (message: SessionResponse): CliCommandResult => ({
-  exitCode: message.exitCode ?? null,
-  signal: null,
-  stdout: message.stdout ?? "",
-  stderr: message.stderr ?? "",
-  json: parseCliStdout(message.stdout ?? ""),
-});
+const stopChild = (
+  child: ChildProcessWithoutNullStreams,
+  graceMs: number,
+): Promise<void> => stopOwnedChildProcess(child, graceMs, "shared CLI process");
+
+const commandResult = (message: SessionResponse): CliResult =>
+  withParsedStdout({
+    exitCode: message.exitCode ?? null,
+    signal: null,
+    stdout: message.stdout ?? "",
+    stderr: message.stderr ?? "",
+  });
 
 const writeChild = (
   child: ChildProcessWithoutNullStreams,
@@ -157,11 +158,14 @@ class SharedCliProcess implements CliCommandSession {
 
   readonly #commandLimit: number;
   readonly #residentLimitBytes: number;
+  readonly #startTimeoutMs: number | undefined;
+  readonly #requestTimeoutMs: number | undefined;
+  readonly #shutdownGraceMs: number;
   #child: ChildProcessWithoutNullStreams | undefined;
   #childEnvKey: string | undefined;
   #commands = 0;
   #residentBytes: number | undefined;
-  #retiring: Promise<void> | undefined;
+  #retiring: RetiredWorker | undefined;
   #closed = false;
   #closing: Promise<void> | undefined;
   #starting: Promise<void> | undefined;
@@ -181,10 +185,28 @@ class SharedCliProcess implements CliCommandSession {
       dependencies.residentLimitBytes,
       RESIDENT_REUSE_LIMIT_BYTES,
     );
+    this.#startTimeoutMs = selectedTimeout(dependencies.startTimeoutMs);
+    this.#requestTimeoutMs = selectedTimeout(dependencies.requestTimeoutMs);
+    this.#shutdownGraceMs = positiveLimit(
+      dependencies.shutdownGraceMs,
+      SHUTDOWN_GRACE_MS,
+    );
   }
 
-  run(request: CliCommandRequest): Promise<CliCommandResult> {
-    const result = this.#queue.then(() => this.#invoke(request));
+  run(request: CliCommandRequest): Promise<CliResult> {
+    const result = this.#queue.then(async () => {
+      const selected =
+        request.delivery === "budgeted"
+          ? request
+          : {
+              ...request,
+              arguments: await completeEvidenceCliArguments(
+                request.arguments,
+                request.cwd,
+              ),
+            };
+      return this.#invoke(selected);
+    });
     this.#queue = result.then(
       () => undefined,
       () => undefined,
@@ -207,45 +229,83 @@ class SharedCliProcess implements CliCommandSession {
   close(): Promise<void> {
     this.#closed = true;
     if (this.#closing !== undefined) return this.#closing;
-    const attempt = this.#shutdown();
+    let attempt: Promise<void>;
+    attempt = this.#shutdown().catch((error: unknown) => {
+      if (this.#closing === attempt) this.#closing = undefined;
+      throw error;
+    });
     this.#closing = attempt;
     return attempt;
   }
 
   async #shutdown(): Promise<void> {
-    try {
-      const owner = this.#child;
-      if (owner !== undefined) await stopChild(owner);
-      const retiring = this.#retiring;
-      if (retiring !== undefined) await retiring;
-    } catch (error) {
-      this.#closing = undefined;
-      throw error;
-    }
     const pendingStart = this.#starting;
+    this.#failReady(closedError());
+    this.#failPending(closedError());
+    const owner = this.#child;
+    if (owner !== undefined) this.#retire(owner);
+    await this.#finishRetirement();
     if (pendingStart !== undefined) await pendingStart.catch(() => undefined);
   }
 
-  async #invoke(request: CliCommandRequest): Promise<CliCommandResult> {
+  async #invoke(request: CliCommandRequest): Promise<CliResult> {
     if (this.#closed) throw closedError();
-    try {
-      return await this.#run(request);
-    } finally {
+    await this.#finishRetirement();
+    const current = this.#child;
+    if (
+      !this.#reusable(current, envKey(request.environment)) &&
+      current !== undefined
+    ) {
+      this.#retire(current);
       await this.#finishRetirement();
     }
+    if (this.#closed) throw closedError();
+    let result: CliResult;
+    try {
+      if (this.#child === undefined) await this.#start(request.environment);
+      result = await this.#run(request);
+    } catch (primary) {
+      try {
+        await this.#finishRetirement();
+      } catch (cleanup) {
+        const primaryReason =
+          primary instanceof Error ? primary.message : String(primary);
+        const cleanupReason =
+          cleanup instanceof Error ? cleanup.message : String(cleanup);
+        throw new AggregateError(
+          [primary, cleanup],
+          `${primaryReason}; shared CLI cleanup failed: ${cleanupReason}`,
+          { cause: primary },
+        );
+      }
+      throw primary;
+    }
+    await this.#finishRetirement();
+    return result;
   }
 
-  async #run(request: CliCommandRequest): Promise<CliCommandResult> {
-    await this.#ensure(request.environment);
+  async #run(request: CliCommandRequest): Promise<CliResult> {
     const owner = this.#child;
     if (this.#closed || owner === undefined) throw closedError();
     const id = this.#nextId;
     this.#nextId += 1;
-    const result = new Promise<CliCommandResult>((resolve, reject) => {
-      this.#pending = { id, resolve, reject };
+    const result = new Promise<CliResult>((resolve, reject) => {
+      const timer =
+        this.#requestTimeoutMs === undefined
+          ? undefined
+          : setTimeout(() => {
+              this.#failTransport(
+                owner,
+                new Error(
+                  `Shared CLI command did not respond within ${String(this.#requestTimeoutMs)} ms`,
+                ),
+              );
+            }, this.#requestTimeoutMs);
+      timer?.unref();
+      this.#pending = { id, resolve, reject, timer };
     });
     try {
-      await writeChild(
+      void writeChild(
         owner,
         encodeCliSessionFrame({
           id,
@@ -253,7 +313,9 @@ class SharedCliProcess implements CliCommandSession {
           cwd: request.cwd,
           env: request.environment,
         }),
-      );
+      ).catch((error: unknown) => {
+        this.#failTransport(owner, error);
+      });
     } catch (error) {
       this.#failTransport(owner, error);
     }
@@ -263,11 +325,14 @@ class SharedCliProcess implements CliCommandSession {
   async #finishRetirement(): Promise<void> {
     const retiring = this.#retiring;
     if (retiring === undefined) return;
-    try {
-      await retiring;
-    } finally {
-      if (this.#retiring === retiring) this.#retiring = undefined;
-    }
+    retiring.attempt ??= stopChild(
+      retiring.child,
+      this.#shutdownGraceMs,
+    ).finally(() => {
+      retiring.attempt = undefined;
+    });
+    await retiring.attempt;
+    if (this.#retiring === retiring) this.#retiring = undefined;
   }
 
   #reusable(
@@ -289,16 +354,6 @@ class SharedCliProcess implements CliCommandSession {
     );
   }
 
-  async #ensure(environment: Readonly<Record<string, string>>): Promise<void> {
-    if (this.#closed) throw closedError();
-    const key = envKey(environment);
-    const current = this.#child;
-    if (this.#reusable(current, key)) return;
-    if (current !== undefined) await stopChild(current);
-    if (this.#closed) throw closedError();
-    await this.#start(environment);
-  }
-
   #start(environment: Readonly<Record<string, string>>): Promise<void> {
     if (this.#closed) return Promise.reject(closedError());
     const started = this.#spawnWorker(environment);
@@ -311,12 +366,25 @@ class SharedCliProcess implements CliCommandSession {
       this.#rejectReady = reject;
     });
     this.#starting = ready;
+    const timer =
+      this.#startTimeoutMs === undefined
+        ? undefined
+        : setTimeout(() => {
+            this.#failTransport(
+              started,
+              new Error(
+                `Shared CLI worker did not become ready within ${String(this.#startTimeoutMs)} ms`,
+              ),
+            );
+          }, this.#startTimeoutMs);
+    timer?.unref();
     this.#watch(started);
     if (this.#closed) {
-      signalChild(started, "SIGTERM");
       this.#failReady(closedError());
+      this.#retire(started);
     }
     return ready.finally(() => {
+      clearTimeout(timer);
       if (this.#starting === ready) this.#starting = undefined;
     });
   }
@@ -328,6 +396,13 @@ class SharedCliProcess implements CliCommandSession {
     started.stdout.on("data", (chunk: Buffer) => {
       try {
         reader(chunk);
+      } catch (error) {
+        this.#failTransport(started, error);
+      }
+    });
+    started.stdout.once("end", () => {
+      try {
+        reader.finish();
       } catch (error) {
         this.#failTransport(started, error);
       }
@@ -378,6 +453,7 @@ class SharedCliProcess implements CliCommandSession {
       return;
     }
     this.#pending = undefined;
+    clearTimeout(current.timer);
     if (message.fatal === true) {
       this.#retire(owner);
     } else {
@@ -394,7 +470,7 @@ class SharedCliProcess implements CliCommandSession {
     }
     this.#commands = 0;
     this.#residentBytes = undefined;
-    this.#retiring = stopChild(owner);
+    this.#retiring ??= { child: owner, attempt: undefined };
   }
 
   #onClose(
@@ -418,15 +494,13 @@ class SharedCliProcess implements CliCommandSession {
     if (this.#child !== owner) return;
     this.#failReady(error);
     this.#failPending(error);
-    // Clear the worker before the queued command runs. SIGTERM does not set
-    // signalCode until the process actually exits, so #reusable would still
-    // accept this process and write into it.
     this.#retire(owner);
   }
 
   #failPending(error: unknown): void {
     const current = this.#pending;
     this.#pending = undefined;
+    clearTimeout(current?.timer);
     current?.reject(error);
   }
 
@@ -438,11 +512,6 @@ class SharedCliProcess implements CliCommandSession {
   }
 }
 
-/**
- * Keep one compiled CLI process for commands that share an environment.
- * The process restarts after its command limit, after a reported resident-set
- * limit, when the environment changes, or when a command fails fatally.
- */
 export const createCliCommandSession = (
   dependencies: CliCommandSessionDependencies = {},
 ): CliCommandSession => new SharedCliProcess(dependencies);

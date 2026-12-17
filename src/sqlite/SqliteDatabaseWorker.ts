@@ -1,13 +1,32 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { open, readFile, writeFile } from "node:fs/promises";
 import { z } from "zod";
 import { inspectSqliteDatabaseInputSchema } from "../domain/sqlite/sqliteDatabase.js";
+import { foreignHeaderPrefix, SQLITE_HEADER } from "../domain/sqliteFormat.js";
+import { OwnedFileHandle } from "../filesystem/OwnedFileHandle.js";
+import { withOwnedFileHandle } from "../filesystem/OwnedRegularFile.js";
+import { readFileHandleRange } from "../filesystem/readFileHandleRange.js";
 import { inspectSqliteDatabaseSnapshot } from "./SqliteDatabaseInspection.js";
 import {
   SQLITE_DATABASE_LIMITS,
   SqliteColumnEvaluationFailure,
+  SqliteColumnLimitFailure,
   SqliteInspectionFailure,
+  SqliteNotADatabaseFailure,
   sqlitePrimaryResultCode,
 } from "./SqliteDatabaseLimits.js";
+import { errorMessage } from "../kernel/errorMessage.js";
+
+const SQLITE_NOTADB = 26;
+
+const classifyRejectedHeader = async (
+  path: string,
+): Promise<"unrecognized" | "malformed"> => {
+  const owner = new OwnedFileHandle(await open(path, "r"));
+  return withOwnedFileHandle(path, owner, {}, async (handle) => {
+    const prefix = await readFileHandleRange(handle, 0, SQLITE_HEADER.length);
+    return foreignHeaderPrefix(prefix) ? "unrecognized" : "malformed";
+  });
+};
 
 const requestSchema = z.strictObject({
   snapshot_path: z.string(),
@@ -32,7 +51,7 @@ const main = async (): Promise<void> => {
     };
   } catch (cause: unknown) {
     const code = sqlitePrimaryResultCode(cause);
-    const message = cause instanceof Error ? cause.message : String(cause);
+    const message = errorMessage(cause);
     reply =
       cause instanceof SqliteColumnEvaluationFailure
         ? {
@@ -41,18 +60,29 @@ const main = async (): Promise<void> => {
             message,
             readable_columns: cause.readableColumns,
           }
-        : {
-            ok: false,
-            reason:
-              cause instanceof SqliteInspectionFailure
-                ? cause.reason
-                : code === 7
-                  ? "memory"
-                  : code === 18
-                    ? "output-limit"
-                    : "format",
-            message,
-          };
+        : cause instanceof SqliteColumnLimitFailure
+          ? {
+              ok: false,
+              reason: cause.reason,
+              message,
+              selected_columns: cause.selectedColumns,
+              engine_column_limit: cause.engineColumnLimit,
+            }
+          : {
+              ok: false,
+              reason:
+                code === SQLITE_NOTADB ||
+                cause instanceof SqliteNotADatabaseFailure
+                  ? await classifyRejectedHeader(request.snapshot_path)
+                  : cause instanceof SqliteInspectionFailure
+                    ? cause.reason
+                    : code === 7
+                      ? "memory"
+                      : code === 18
+                        ? "output-limit"
+                        : "malformed",
+              message,
+            };
   }
   let encoded = JSON.stringify(reply);
   if (Buffer.byteLength(encoded) > SQLITE_DATABASE_LIMITS.outputBytes)

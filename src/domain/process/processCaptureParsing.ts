@@ -1,30 +1,15 @@
-import {
-  processCaptureSchema,
-  type UnverifiedProcessCapture,
-} from "./processCapture.js";
+import { z } from "zod";
 
-declare class ProcessCaptureProof {
-  private readonly verified: never;
-}
+import { processCaptureSchema } from "./processCapture.js";
 
-/** Semantically verified process capture value. */
-export type ProcessCapture = UnverifiedProcessCapture & ProcessCaptureProof;
+declare const processCaptureProof: unique symbol;
+const verifiedProcessCaptureSchema =
+  processCaptureSchema.brand<typeof processCaptureProof>();
 
-const verifiedCaptures = new WeakSet<UnverifiedProcessCapture>();
+export type ProcessCapture = z.output<typeof verifiedProcessCaptureSchema>;
 
-const isVerifiedCapture = (
-  capture: UnverifiedProcessCapture,
-): capture is ProcessCapture => verifiedCaptures.has(capture);
+export const safeParseProcessCapture = (input: unknown) =>
+  verifiedProcessCaptureSchema.safeParse(input);
 
-const attachProof = (capture: UnverifiedProcessCapture): ProcessCapture => {
-  verifiedCaptures.add(capture);
-  if (isVerifiedCapture(capture)) return capture;
-  throw new TypeError("Process Capture proof ownership failed");
-};
-
-/**
- * Parse unknown input and reject invalid commitments or semantics. Failures
- * throw the schema's ZodError so structural and semantic issues stay together.
- */
 export const parseProcessCapture = (input: unknown): ProcessCapture =>
-  attachProof(processCaptureSchema.parse(input));
+  verifiedProcessCaptureSchema.parse(input);

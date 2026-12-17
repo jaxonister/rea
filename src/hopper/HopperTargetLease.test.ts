@@ -1,3 +1,4 @@
+import { requirePermissionDenial } from "../../tests/fixtures/permissionDenial.js";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
 import {
@@ -20,7 +21,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   acquireHopperTargetLease,
   acquireLinuxHopperApplicationLease,
-} from "../process/HopperLease.js";
+} from "./HopperLease.js";
 
 const directories: string[] = [];
 
@@ -31,6 +32,8 @@ afterEach(async () => {
       .map((directory) => rm(directory, { recursive: true, force: true })),
   );
 });
+
+const describePosix = describe.skipIf(process.platform === "win32");
 
 describe.skipIf(process.platform === "win32")(
   "Hopper lease directory admission",
@@ -73,9 +76,10 @@ describe.skipIf(process.platform === "win32")(
       expect((await lstat(alias)).isSymbolicLink()).toBe(true);
     });
 
-    it.skipIf(process.getuid?.() === 0)(
+    it.skipIf(process.platform === "win32")(
       "explains unreadable directory recovery without changing unverified permissions",
-      async () => {
+      async (context) => {
+        await requirePermissionDenial(context, "directory-read");
         const directory = await temporaryDirectory();
         await chmod(directory, 0o333);
         try {
@@ -92,8 +96,6 @@ describe.skipIf(process.platform === "win32")(
             ),
           });
           expect((await lstat(directory)).mode & 0o777).toBe(0o333);
-          // This fixture owns the directory. Apply the documented recovery,
-          // then exercise the same production acquisition again.
           await chmod(directory, 0o700);
           const recovered = await acquireLinuxHopperApplicationLease({
             directory,
@@ -110,7 +112,7 @@ describe.skipIf(process.platform === "win32")(
   },
 );
 
-describe("Hopper target leases", () => {
+describePosix("Hopper target leases", () => {
   it("reports the owning REA session for a duplicate target and profile", async () => {
     const directory = await temporaryDirectory();
     const targetPath = await temporaryTarget();
@@ -220,7 +222,7 @@ describe("Hopper target leases", () => {
   );
 });
 
-describe("Linux Hopper application leases", () => {
+describePosix("Linux Hopper application leases", () => {
   it("reserves the shared application until its owner releases it", async () => {
     const directory = await temporaryDirectory();
     const first = await acquireLinuxHopperApplicationLease({
@@ -272,7 +274,10 @@ describe("Linux Hopper application leases", () => {
       await once(server, "listening");
       try {
         await expect(
-          acquireLinuxHopperApplicationLease({ directory, runId: "new-owner" }),
+          acquireLinuxHopperApplicationLease({
+            directory,
+            runId: "new-owner",
+          }),
         ).rejects.toMatchObject({
           _tag: "HopperStartError",
           userMessage: expect.stringContaining("left unchanged"),
@@ -308,7 +313,6 @@ describe("Linux Hopper application leases", () => {
       socket.on("close", () => sockets.delete(socket));
       socket.on("error", () => undefined);
       socket.write(response.subarray(0, split), () => {
-        // Let the client consume the incomplete UTF-8 sequence before the tail.
         setImmediate(() =>
           setImmediate(() => socket.end(response.subarray(split))),
         );
@@ -342,29 +346,32 @@ describe("Linux Hopper application leases", () => {
   });
 });
 
-it("leaves a stale socket unchanged while another process reserves its recovery", async () => {
-  const directory = await temporaryDirectory();
-  const socketPath = await releasedApplicationSocket(directory);
-  await leaveStaleSocket(socketPath);
-  const recoveryPath = `${socketPath}.recovery`;
-  await mkdir(recoveryPath, { mode: 0o700 });
-  const stale = await lstat(socketPath);
-  await expect(
-    acquireLinuxHopperApplicationLease({ directory, runId: "competing" }),
-  ).rejects.toMatchObject({
-    _tag: "HopperStartError",
-    userMessage: expect.stringContaining(recoveryPath),
-  });
-  expect((await lstat(socketPath)).ino).toBe(stale.ino);
-  await rmdir(recoveryPath);
-  const recovered = await acquireLinuxHopperApplicationLease({
-    directory,
-    runId: "after-recovery",
-  });
-  expect(recovered.acquired).toBe(true);
-  if (recovered.acquired) await recovered.lease.release();
-  expect(await readdir(directory)).toEqual([]);
-});
+it.skipIf(process.platform === "win32")(
+  "leaves a stale socket unchanged while another process reserves its recovery",
+  async () => {
+    const directory = await temporaryDirectory();
+    const socketPath = await releasedApplicationSocket(directory);
+    await leaveStaleSocket(socketPath);
+    const recoveryPath = `${socketPath}.recovery`;
+    await mkdir(recoveryPath, { mode: 0o700 });
+    const stale = await lstat(socketPath);
+    await expect(
+      acquireLinuxHopperApplicationLease({ directory, runId: "competing" }),
+    ).rejects.toMatchObject({
+      _tag: "HopperStartError",
+      userMessage: expect.stringContaining(recoveryPath),
+    });
+    expect((await lstat(socketPath)).ino).toBe(stale.ino);
+    await rmdir(recoveryPath);
+    const recovered = await acquireLinuxHopperApplicationLease({
+      directory,
+      runId: "after-recovery",
+    });
+    expect(recovered.acquired).toBe(true);
+    if (recovered.acquired) await recovered.lease.release();
+    expect(await readdir(directory)).toEqual([]);
+  },
+);
 
 const leaveStaleSocket = async (socketPath: string): Promise<void> => {
   await promisify(execFile)(process.execPath, [

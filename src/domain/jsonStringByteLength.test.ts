@@ -42,3 +42,30 @@ it("counts adjacent surrogates, escapes and multibyte text as native JSON encode
     }
   expect(mismatches).toEqual([]);
 });
+
+it("preserves exact length and budget overflow for long path-like strings", () => {
+  const path = "fixtures/segment-0123456789/".repeat(80);
+  for (const tail of ["", '"', "\\", "\n", "é𐐷", 'é"𐐷', "\ud800"]) {
+    const value = path + tail;
+    const expected = Buffer.byteLength(JSON.stringify(value));
+    expect(jsonStringByteLength(value, expected)).toBe(expected);
+    expect(jsonStringByteLength(value, expected - 1)).toBeGreaterThan(
+      expected - 1,
+    );
+    expect(jsonStringByteLength(value, 128)).toBeGreaterThan(128);
+  }
+});
+
+it("preserves byte counts when a surrogate pair crosses a measurement chunk", () => {
+  const value = '"' + "a".repeat(8190) + "😀" + "\\\u0000é中".repeat(5000);
+  const exact = Buffer.byteLength(JSON.stringify(value), "utf8");
+  for (const budget of [8191, 8192, 8193, 8194, 8195, 8198, exact - 1, exact]) {
+    let expected = 2;
+    for (const character of value) {
+      if (expected > budget) break;
+      expected += Buffer.byteLength(JSON.stringify(character), "utf8") - 2;
+    }
+    expect(jsonStringByteLength(value, budget)).toBe(expected);
+  }
+  expect(jsonStringByteLength(value)).toBe(exact);
+});

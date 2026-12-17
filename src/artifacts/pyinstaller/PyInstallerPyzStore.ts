@@ -9,21 +9,32 @@ import {
   openRegularFile,
   RegularFileAdmissionFailure,
   sameRegularFileState,
+  type StableRegularFileDescriptor,
 } from "../../filesystem/RegularFile.js";
-import { ArtifactReaderFailure } from "../ArtifactReader.js";
 import {
+  ArtifactReaderFailure,
   ArtifactResourceScope,
   type ArtifactResourceOwner,
-} from "../ArtifactResourceScope.js";
-import { abortIfNeeded } from "../ArtifactHash.js";
-import { readArtifactFileChunks } from "../readArtifactFileChunks.js";
-import { pyInstallerMemberStream } from "./PyInstallerMemberStream.js";
-import type { CArchiveEntry } from "./CArchiveLayout.js";
+  readArtifactFileChunks,
+  abortIfNeeded,
+  artifactFileAdmissionFailure,
+  malformedArtifact,
+} from "../../resources/index.js";
+import {
+  pyInstallerMemberStream,
+  readPyInstallerMemberPrefix,
+} from "./PyInstallerMemberStream.js";
+import {
+  isCArchivePythonModule,
+  type CArchiveEntry,
+} from "./CArchiveLayout.js";
 import type { PyInstallerMember } from "./CArchiveMembers.js";
-import { pyInstallerFileAdmissionFailure } from "./PyInstallerFileAdmission.js";
+import {
+  reconstructedPycHeader,
+  isHeaderlessPythonCode,
+  type CArchiveBytecodeHeader,
+} from "./PythonBytecode.js";
 
-// Each outer-compressed image retains one inode and its identity until close.
-// This is a per-reader filesystem capacity budget, independent of byte budgets.
 const MAX_PRIVATE_PYZ_IMAGES = 128;
 
 interface StoredImage {
@@ -36,7 +47,6 @@ export interface PyInstallerMemberSource {
   readonly close?: (primary?: unknown) => Promise<void>;
 }
 
-/** The reader's operation scope drains work before retiring these private files. */
 export class PyInstallerPyzStore {
   #root: string | undefined;
   #serial = 0;
@@ -56,16 +66,60 @@ export class PyInstallerPyzStore {
       );
   }
 
+  async bytecodeHeader(
+    handle: FileHandle,
+    archiveStart: number,
+    entry: CArchiveEntry,
+    magic: Buffer | undefined,
+    signal?: AbortSignal,
+  ): Promise<CArchiveBytecodeHeader> {
+    const unchanged = { header: undefined, limitation: undefined };
+    if (magic === undefined) return unchanged;
+    if (entry.role === "script")
+      return { header: reconstructedPycHeader(magic), limitation: undefined };
+    if (!isCArchivePythonModule(entry)) return unchanged;
+    const prefix = await readPyInstallerMemberPrefix(
+      async (active) =>
+        (
+          await this.memberSource(
+            {
+              kind: "carchive",
+              archiveStart,
+              source: entry,
+              header: undefined,
+            },
+            handle,
+            active,
+          )
+        ).source,
+      {
+        sourceBytes: entry.compressedSize,
+        compressed: entry.compressionFlag === 1,
+        expectedBytes: entry.uncompressedSize,
+        maxBytes: entry.uncompressedSize,
+        signal: signal ?? new AbortController().signal,
+      },
+      4,
+    );
+    return isHeaderlessPythonCode(prefix)
+      ? { header: reconstructedPycHeader(magic), limitation: undefined }
+      : {
+          header: undefined,
+          limitation:
+            "CArchive module is not identified as headerless marshal code; its original bytes are preserved without reconstructing a Python bytecode header.",
+        };
+  }
+
   async spool(
     handle: FileHandle,
     archiveStart: number,
     entry: CArchiveEntry,
     signal?: AbortSignal,
-  ): Promise<{ handle: FileHandle; start: number }> {
+  ): Promise<{ handle: FileHandle; start: number; size: number }> {
     abortIfNeeded(signal);
     if (entry.compressedSize === 0)
-      throw new ArtifactReaderFailure(
-        "format",
+      throw malformedArtifact(
+        "pyinstaller",
         "Compressed PYZ image has no zlib bytes",
       );
     this.#root ??= await mkdtemp(join(tmpdir(), "rea-pyz-"));
@@ -88,17 +142,15 @@ export class PyInstallerPyzStore {
     });
     const copied = this.#writeImage(writer, stream.output, signal);
     const outcomes = await Promise.allSettled([stream.completion, copied]);
-    // A failed native write can retire the upstream stream. Preserve that I/O
-    // failure instead of replacing it with a secondary premature-close error.
     const copy = outcomes[1];
     if (copy?.status === "rejected") throw copy.reason;
     const decoded = outcomes[0];
     if (decoded?.status === "rejected") throw decoded.reason;
     await this.release(writer);
     abortIfNeeded(signal);
-    const opened = await this.#admit(path, signal);
-    this.#images.set(opened, { path, initial: await opened.stat() });
-    return { handle: opened, start: 0 };
+    const { handle: opened, initial } = await this.#admit(path, signal);
+    this.#images.set(opened, { path, initial });
+    return { handle: opened, start: 0, size: initial.size };
   }
 
   async release(handle: FileHandle): Promise<void> {
@@ -124,7 +176,7 @@ export class PyInstallerPyzStore {
     let verify: (() => Promise<void>) | undefined;
     let close: ((primary?: unknown) => Promise<void>) | undefined;
     if (image !== undefined) {
-      handle = await this.#admit(image.path, signal);
+      ({ handle } = await this.#admit(image.path, signal));
       const opened = handle;
       verify = () => this.#verifyImage(opened, image);
       close = async (primary) => {
@@ -179,18 +231,22 @@ export class PyInstallerPyzStore {
     this.#images.clear();
   }
 
-  async #admit(path: string, signal?: AbortSignal): Promise<FileHandle> {
+  async #admit(
+    path: string,
+    signal?: AbortSignal,
+  ): Promise<StableRegularFileDescriptor> {
     try {
-      const handle = await openRegularFile(path, {
+      const source = await openRegularFile(path, {
         symlinks: "reject",
         signal,
+        changeTime: "as-written",
       });
-      this.#retain(path, new OwnedFileHandle(handle));
-      return handle;
+      this.#retain(path, new OwnedFileHandle(source.handle));
+      return source;
     } catch (cause: unknown) {
       if (cause instanceof RegularFileAdmissionFailure)
         this.#retain(path, cause.owner);
-      throw pyInstallerFileAdmissionFailure(path, cause);
+      throw artifactFileAdmissionFailure(path, "PyInstaller", cause);
     }
   }
 
@@ -207,8 +263,6 @@ export class PyInstallerPyzStore {
   ): Promise<void> {
     let position = 0;
     for await (const chunk of source as AsyncIterable<Buffer>) {
-      // Stop writing after cancellation; drain only already-produced bytes so
-      // the descriptor source can report its in-flight I/O outcome truthfully.
       if (signal?.aborted) continue;
       let offset = 0;
       try {
@@ -250,6 +304,7 @@ export class PyInstallerPyzStore {
       throw new ArtifactReaderFailure(
         "integrity",
         "Private PYZ image changed after parsing",
+        { integrityCheck: "container-identity" },
       );
   }
 }

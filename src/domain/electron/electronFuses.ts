@@ -6,20 +6,14 @@ import {
   localPathStringSchema,
 } from "../localPath.js";
 
-/** ASCII sentinel that introduces an Electron fuse wire in an Electron binary. */
 export const ELECTRON_FUSE_SENTINEL = "dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX";
 
-/** Wire bytes from the Electron fuse wire: disabled, enabled, and removed. */
 export const ELECTRON_FUSE_STATE_BYTES = {
   disabled: 0x30,
   enabled: 0x31,
   removed: 0x72,
 } as const;
 
-/**
- * FuseV1 index order. An index past this table, or any index on another wire
- * version, keeps a null name and its raw byte.
- */
 export const ELECTRON_FUSE_V1_NAMES = [
   "RunAsNode",
   "EnableCookieEncryption",
@@ -64,19 +58,18 @@ const OTHER_MEANS_LIMITATION =
 const MISSING_SENTINEL_LIMITATION =
   "A missing sentinel means fuse state is unknown, not that every fuse is disabled.";
 
-const byteSchema = z.number().int().min(0).max(255);
+const byteSchema = z.int().min(0).max(255);
 const fuseStateSchema = z.enum(["enabled", "disabled", "removed", "unknown"]);
 
-/** One fuse byte, with a version-1 name when the pinned table covers its index. */
 export const electronFuseSchema = z.strictObject({
-  index: z.number().int().nonnegative(),
+  index: z.int().nonnegative(),
   name: z.string().min(1).nullable(),
   state: fuseStateSchema,
   raw_byte: byteSchema,
 });
 
 const electronFuseSentinelSchema = z.strictObject({
-  sentinel_offset: z.number().int().nonnegative(),
+  sentinel_offset: z.int().nonnegative(),
   wire_version: byteSchema.nullable(),
   declared_length: byteSchema.nullable(),
   fuses: z.array(electronFuseSchema),
@@ -84,21 +77,21 @@ const electronFuseSentinelSchema = z.strictObject({
 });
 
 const electronFuseSliceSchema = z.strictObject({
-  index: z.number().int().nonnegative(),
-  file_offset: z.number().int().nonnegative(),
-  size: z.number().int().nonnegative(),
+  index: z.int().nonnegative(),
+  file_offset: z.int().nonnegative(),
+  size: z.int().nonnegative(),
   architecture: z.string().min(1).nullable(),
-  sentinel_count: z.number().int().nonnegative(),
+  hidden: z.boolean().exactOptional(),
+  sentinel_count: z.int().nonnegative(),
   sentinels: z.array(electronFuseSentinelSchema),
 });
 
 const implicationLocation = {
   relationship: z.literal("derivation"),
-  slice_index: z.number().int().nonnegative(),
-  sentinel_offset: z.number().int().nonnegative(),
+  slice_index: z.int().nonnegative(),
+  sentinel_offset: z.int().nonnegative(),
 };
 
-/** Derived runtime meaning of one observed fuse byte. The fuse bytes stay observed. */
 export const electronFuseImplicationSchema = z.discriminatedUnion("subject", [
   z.strictObject({
     ...implicationLocation,
@@ -130,7 +123,6 @@ export const electronFuseImplicationSchema = z.discriminatedUnion("subject", [
   }),
 ]);
 
-/** Inline fuse observation for one selected app bundle or Electron executable. */
 export const electronFuseReportSchema = z
   .strictObject({
     artifact: z
@@ -138,7 +130,7 @@ export const electronFuseReportSchema = z
         selected_path: localPathStringSchema,
         resolved_path: localPathStringSchema,
         sha256: digestSchema,
-        bytes: z.number().int().nonnegative(),
+        bytes: z.int().nonnegative(),
         format: z.enum(["mach-o", "mach-o-universal", "pe", "elf"]),
       })
       .describe(
@@ -177,7 +169,6 @@ export type InspectElectronFusesInput = z.infer<
   typeof inspectElectronFusesInputSchema
 >;
 
-/** Decode one fuse wire byte. Any other value stays unknown and keeps the raw byte. */
 export const electronFuseState = (byte: number): ElectronFuseState => {
   if (byte === ELECTRON_FUSE_STATE_BYTES.disabled) return "disabled";
   if (byte === ELECTRON_FUSE_STATE_BYTES.enabled) return "enabled";
@@ -185,18 +176,12 @@ export const electronFuseState = (byte: number): ElectronFuseState => {
   return "unknown";
 };
 
-/** Pinned version-1 name, or null when this wire version or index has no table entry. */
 export const electronFuseName = (
   wireVersion: number,
   index: number,
 ): string | null =>
   wireVersion === 1 ? (ELECTRON_FUSE_V1_NAMES[index] ?? null) : null;
 
-/**
- * Attach derivations and reading limitations without choosing among multiple
- * sentinels. Embedded ASAR integrity is compiled only for Mach-O and PE, so an
- * ELF byte stays observed and its enforcement outcome stays unknown.
- */
 export const describeElectronFuseFindings = (
   slices: readonly ElectronFuseSlice[],
   container: ElectronFuseReport["artifact"]["format"],
@@ -227,7 +212,6 @@ export const describeElectronFuseFindings = (
   return { runtime_implications, limitations };
 };
 
-/** Electron compiles this validation for macOS (Mach-O) and Windows (PE) only. */
 const embeddedAsarIntegrityApplies = (
   container: ElectronFuseReport["artifact"]["format"],
 ): boolean =>

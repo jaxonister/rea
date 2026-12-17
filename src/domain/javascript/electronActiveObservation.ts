@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { MAX_NODE_TIMER_DELAY_MS } from "../analysisResourceLimits.js";
 import { absoluteLocalPathStringSchema } from "../localPath.js";
 
 const absolutePathSchema = z
@@ -12,7 +13,7 @@ const absolutePathSchema = z
     "provider path must be absolute",
   );
 
-const windowIndexSchema = z.number().int().min(0);
+const windowIndexSchema = z.int().min(0);
 
 const deepLinkUrlSchema = z
   .string()
@@ -21,7 +22,6 @@ const deepLinkUrlSchema = z
     try {
       return new URL(value).protocol.length > 0;
     } catch (cause: unknown) {
-      // Invalid input fails the refinement.
       void cause;
       return false;
     }
@@ -37,7 +37,13 @@ const actionSchema = z.discriminatedUnion("kind", [
   z.strictObject({
     step_id: z.string().min(1),
     kind: z.literal("wait"),
-    duration_ms: z.number().int().min(0),
+    duration_ms: z
+      .int()
+      .min(0)
+      .max(MAX_NODE_TIMER_DELAY_MS)
+      .describe(
+        `Wait this many milliseconds, from 0 to ${String(MAX_NODE_TIMER_DELAY_MS)}; the wait ends early on cancellation.`,
+      ),
     window_index: windowIndexSchema.optional(),
   }),
   z.strictObject({
@@ -58,7 +64,6 @@ const actionSchema = z.discriminatedUnion("kind", [
   }),
 ]);
 
-/** Input for one explicit, provider-owned Electron runtime experiment. */
 export const electronActiveObservationInputSchema = z.strictObject({
   executable_path: absoluteLocalPathStringSchema.describe(
     "Absolute local filesystem path for the Electron executable; relative paths are rejected.",
@@ -84,9 +89,8 @@ export type ElectronActiveObservationInput = z.infer<
   typeof electronActiveObservationInputSchema
 >;
 
-/** Canonical active Electron event shared by the hook boundary and public timeline. */
 export const electronActiveTimelineEventSchema = z.strictObject({
-  sequence: z.number().int().min(1),
+  sequence: z.int().min(1),
   correlation_id: z.string().nullable(),
   kind: z.enum([
     "main-handler-invocation",
@@ -156,15 +160,13 @@ const ipcEventSchema = electronActiveTimelineEventSchema.extend({
   ]),
 });
 
-/** Process facts shared by the runtime boundary and retained active observation. */
 export const electronActiveProcessMetricSchema = z.strictObject({
-  pid: z.number().int().min(1),
+  pid: z.int().min(1),
   type: z.string().min(1),
   name: z.string().nullable(),
   service_name: z.string().nullable(),
 });
 
-/** Window facts shared by the runtime boundary and retained active observation. */
 export const electronActiveWindowSchema = z.strictObject({
   window_id: z.string(),
   web_contents_id: z.string(),
@@ -175,6 +177,7 @@ export const electronActiveWindowSchema = z.strictObject({
 });
 
 const coverageSchema = z.strictObject({
+  // lifecycle-state: how the observation session ended (attach, hook conflict, exit, cleanup).
   status: z.enum([
     "complete",
     "partial_attach",
@@ -199,7 +202,7 @@ const actionResultContextShape = {
   ]),
   window_index: windowIndexSchema.nullable(),
   target: z.string().nullable(),
-  elapsed_ms: z.number().int().min(0),
+  elapsed_ms: z.int().min(0),
 };
 
 const actionResultSchema = z.discriminatedUnion("status", [
@@ -215,7 +218,6 @@ const actionResultSchema = z.discriminatedUnion("status", [
   }),
 ]);
 
-/** Result of a provider-owned Electron runtime experiment. */
 export const electronActiveObservationResultSchema = z.strictObject({
   application: z.strictObject({
     executable_path: absolutePathSchema,
@@ -231,36 +233,36 @@ export const electronActiveObservationResultSchema = z.strictObject({
   }),
   ipc: z.strictObject({
     events: z.array(ipcEventSchema),
-    observed: z.number().int().min(0),
-    dropped: z.number().int().min(0),
+    observed: z.int().min(0),
+    dropped: z.int().min(0),
   }),
   timeline: z.strictObject({
     events: z.array(electronActiveTimelineEventSchema),
-    observed: z.number().int().min(0),
-    dropped: z.number().int().min(0),
+    observed: z.int().min(0),
+    dropped: z.int().min(0),
   }),
   retention: z.strictObject({
-    budget_bytes: z.number().int().min(0),
-    estimated_retained_bytes: z.number().int().min(0),
-    event_serialized_byte_upper_bound: z.number().int().min(0),
-    retained: z.number().int().min(0),
-    dropped: z.number().int().min(0),
+    budget_bytes: z.int().min(0),
+    estimated_retained_bytes: z.int().min(0),
+    event_serialized_byte_upper_bound: z.int().min(0),
+    retained: z.int().min(0),
+    dropped: z.int().min(0),
     dropped_event_families: z.array(
       z.strictObject({
         family: z.string().min(1),
-        count: z.number().int().min(1),
+        count: z.int().min(1),
       }),
     ),
     dropped_event_roles: z.array(
       z.strictObject({
         role: z.string().min(1),
-        count: z.number().int().min(1),
+        count: z.int().min(1),
       }),
     ),
-    observed_ipc: z.number().int().min(0),
-    dropped_ipc: z.number().int().min(0),
-    observed_runtime: z.number().int().min(0),
-    dropped_runtime: z.number().int().min(0),
+    observed_ipc: z.int().min(0),
+    dropped_ipc: z.int().min(0),
+    observed_runtime: z.int().min(0),
+    dropped_runtime: z.int().min(0),
   }),
   coverage: coverageSchema,
   limitations: z.array(z.string()),
@@ -269,7 +271,6 @@ export type ElectronActiveObservationResult = z.infer<
   typeof electronActiveObservationResultSchema
 >;
 
-/** Observations collected before an Electron capture failed its cleanup boundary. */
 export interface ElectronActivePartialObservation {
   readonly kind: "electron-active-observation";
   readonly capture: Omit<ElectronActiveObservationResult, "application"> & {

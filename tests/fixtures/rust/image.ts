@@ -1,6 +1,6 @@
-import { deflateSync } from "node:zlib";
+import { encodeUleb } from "../../../src/native/BinaryInteger.fixture.js";
+import { deflateSync, zstdCompressSync } from "node:zlib";
 
-/** zlib payload matching the embedded dependency JSON shape. */
 export const rustDependencyPayload = (
   document: unknown = {
     packages: [
@@ -17,10 +17,41 @@ export const rustDependencyPayload = (
   },
 ): Buffer => deflateSync(Buffer.from(JSON.stringify(document)));
 
+export const compressRustElfSectionNames = (
+  bytes: Buffer,
+  compressionType = 1,
+): Buffer => {
+  const sectionOffset = Number(bytes.readBigUInt64LE(40));
+  const sectionWidth = bytes.readUInt16LE(58);
+  const namesIndex = bytes.readUInt16LE(62);
+  const nameHeader = sectionOffset + namesIndex * sectionWidth;
+  const namesOffset = Number(bytes.readBigUInt64LE(nameHeader + 24));
+  const namesSize = Number(bytes.readBigUInt64LE(nameHeader + 32));
+  const names = Buffer.from(
+    bytes.subarray(namesOffset, namesOffset + namesSize),
+  );
+  const compressed =
+    compressionType === 2 ? zstdCompressSync(names) : deflateSync(names);
+  const compressionHeader = Buffer.alloc(24);
+  compressionHeader.writeUInt32LE(compressionType, 0);
+  compressionHeader.writeBigUInt64LE(BigInt(names.length), 8);
+  compressionHeader.writeBigUInt64LE(1n, 16);
+  compressionHeader.copy(bytes, namesOffset);
+  compressed.copy(bytes, namesOffset + compressionHeader.length);
+  bytes.writeBigUInt64LE(
+    bytes.readBigUInt64LE(nameHeader + 8) | 0x800n,
+    nameHeader + 8,
+  );
+  bytes.writeBigUInt64LE(
+    BigInt(compressionHeader.length + compressed.length),
+    nameHeader + 32,
+  );
+  return bytes;
+};
+
 export const RUSTC_HASH = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const RUSTC_PATH = `/rustc/${RUSTC_HASH}/library/core`;
 
-/** Synthetic ELF, PE, or thin Mach-O with an optional dependency section. */
 export const createRustImage = (options: {
   readonly format: "elf" | "pe" | "macho";
   readonly payload?: Buffer;
@@ -46,6 +77,15 @@ export const createRustImage = (options: {
   if (options.format === "elf") writeElf(image);
   else if (options.format === "pe") writePe(image);
   else writeMacho(image);
+  return bytes;
+};
+
+export const rustElfSectionNameFixture = (
+  name: "named" | "empty" | "unavailable",
+): Buffer => {
+  const bytes = createRustImage({ format: "elf", omitSection: true });
+  if (name === "empty") bytes.writeUInt32LE(0, 384);
+  if (name === "unavailable") bytes.writeUInt16LE(0, 62);
   return bytes;
 };
 
@@ -247,22 +287,72 @@ const writeMachoSegment = ({
   body.copy(bytes, fileOffset);
 };
 
-/** Read-only ELF data exceeding the distinct rustc-hash retention capacity. */
+export const WASM_MODULE_HEADER = Buffer.from("0061736d01000000", "hex");
+
+export const wasmSection = (id: number, content: Buffer): Buffer =>
+  Buffer.concat([Buffer.from([id]), encodeUleb(content.length), content]);
+
+export const wasmCustomSection = (
+  name: string | Buffer,
+  payload: Buffer,
+): Buffer => {
+  const encoded = typeof name === "string" ? Buffer.from(name) : name;
+  return wasmSection(
+    0,
+    Buffer.concat([encodeUleb(encoded.length), encoded, payload]),
+  );
+};
+
+export const createRustWasmModule = (
+  options: {
+    readonly payload?: Buffer;
+    readonly omitSection?: boolean;
+    readonly includeRustc?: boolean;
+    readonly sections?: readonly Buffer[];
+  } = {},
+): Buffer => {
+  const rustc = Buffer.from(RUSTC_PATH);
+  const segment = Buffer.concat([
+    Buffer.from([0x01, 0x00, 0x41, 0x80, 0x08, 0x0b]),
+    encodeUleb(rustc.length),
+    rustc,
+  ]);
+  return Buffer.concat([
+    WASM_MODULE_HEADER,
+    wasmSection(1, Buffer.from([0x00])),
+    wasmSection(5, Buffer.from([0x01, 0x00, 0x01])),
+    ...(options.includeRustc === false ? [] : [wasmSection(11, segment)]),
+    ...(options.omitSection === true
+      ? []
+      : [
+          wasmCustomSection(
+            ".dep-v0",
+            options.payload ?? rustDependencyPayload(),
+          ),
+        ]),
+    wasmCustomSection("producers", Buffer.from([0x00])),
+    ...(options.sections ?? []),
+  ]);
+};
+
+export const createWasmSectionFlood = (count: number): Buffer =>
+  Buffer.concat([
+    WASM_MODULE_HEADER,
+    Buffer.alloc(count * 3, Buffer.from([0x00, 0x01, 0x00])),
+  ]);
+
 export const createRustHashOverflowImage = (): Buffer => {
-  const bytes = createRustImage({ format: "elf", omitSection: true });
-  // Without .dep-v0 the read-only section header is the second one, at 384.
-  // Section names end before byte 800, so the hash block starts there.
-  bytes.writeBigUInt64LE(800n, 384 + 24);
-  bytes.writeBigUInt64LE(3296n, 384 + 32);
-  bytes.fill(0, 800);
+  const bytes = Buffer.alloc(8192);
+  createRustImage({ format: "elf" }).copy(bytes);
+  bytes.writeBigUInt64LE(4096n, 448 + 24);
+  bytes.writeBigUInt64LE(65n * 48n, 448 + 32);
   for (let index = 0; index < 65; index += 1) {
     const hash = index.toString(16).padStart(40, "0");
-    bytes.write(`/rustc/${hash}/`, 800 + index * 48, "latin1");
+    bytes.write(`/rustc/${hash}/`, 4096 + index * 48, "latin1");
   }
   return bytes;
 };
 
-/** Valid Rust evidence beside an independently invalid Go metadata section. */
 export const createRustImageWithGoSection = (
   format: "elf" | "macho",
   fault:

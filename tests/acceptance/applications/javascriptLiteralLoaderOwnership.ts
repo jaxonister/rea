@@ -237,51 +237,26 @@ const explicitCompetingLoaders = [
   "absolute require",
 ] as const;
 
-/** Every competing-loader case, in the order the original matrix ran. */
 export const competingLoaderNames = [
   ...explicitCompetingLoaders,
   ...Object.keys(unprovenLoaderSources),
   "single percent main",
 ];
 
-const groupSize = Math.ceil(competingLoaderNames.length / 3);
-/** Three disjoint groups so Vitest can run the matrix on separate workers. */
-export const competingLoaderGroups = [
-  competingLoaderNames.slice(0, groupSize),
-  competingLoaderNames.slice(groupSize, groupSize * 2),
-  competingLoaderNames.slice(groupSize * 2),
+export const cliParityLoaders = [
+  "module.require",
+  "pattern alias",
+  "earlier reassigned module alias",
+  "single percent main",
 ] as const;
 
-/** One public CLI or MCP observation for a competing loader fixture. */
-export const assertCompetingLoaderOwnership = async (
-  surface: "CLI" | "stdio MCP",
-  loader: string,
-  cli: TestCli,
-): Promise<void> => {
+type CompetingLoaderGraph = Awaited<
+  ReturnType<typeof analyzeJavaScriptDirectory>
+>["graph"];
+
+const writeCompetingLoaderFixture = async (loader: string): Promise<string> => {
   const root = await createTestTempDirectory("rea-loader-owner-");
   const single = loader === "single percent main";
-  const inert = [
-    "native array assignment local loader",
-    "exports assignment local loader",
-    "rest assignment local loader",
-    "excluded assignment local loader",
-    "inactive default assignment local loader",
-    "overwritten assignment local loader",
-    "local assigned loader",
-    "overwritten local loader",
-    "invalid absolute ESM",
-    "invalid absolute dynamic import",
-    "builtin alias",
-    "electron alias",
-    "electron main alias",
-    "inactive fallback",
-    "blocked alias",
-    "local module",
-    "projected module",
-    "resolve-only",
-    "missing wildcard alias",
-    "earlier reassigned module alias",
-  ].includes(loader);
   const absolute = loader === "absolute main";
   const main = fixtureMainPath(loader);
   const imports = fixtureImports(loader);
@@ -307,7 +282,38 @@ export const assertCompetingLoaderOwnership = async (
     "shared/index.html": "source-relative decoy",
     "index.html": "artifact-root decoy",
   });
-  const { graph } = await analyzeJavaScriptDirectory(surface, cli, root);
+  return root;
+};
+
+const expectCompetingLoaderGraph = (
+  loader: string,
+  graph: CompetingLoaderGraph,
+): void => {
+  const single = loader === "single percent main";
+  const main = fixtureMainPath(loader);
+  const inert = [
+    "native array assignment local loader",
+    "exports assignment local loader",
+    "rest assignment local loader",
+    "excluded assignment local loader",
+    "inactive default assignment local loader",
+    "overwritten assignment local loader",
+    "local assigned loader",
+    "overwritten local loader",
+    "invalid absolute ESM",
+    "invalid absolute dynamic import",
+    "builtin alias",
+    "electron alias",
+    "electron main alias",
+    "inactive fallback",
+    "blocked alias",
+    "local module",
+    "projected module",
+    "resolve-only",
+    "createRequire base",
+    "missing wildcard alias",
+    "earlier reassigned module alias",
+  ].includes(loader);
   if (loader.startsWith("Windows "))
     expect(graph.edges).toEqual(
       expect.arrayContaining([
@@ -345,19 +351,49 @@ export const assertCompetingLoaderOwnership = async (
           relation: "imports",
           properties: expect.objectContaining({
             kind: "require",
-            specifier: null,
+            operation: "load",
+            specifier: "../shared/window.cjs",
+            resolution_base_path: "../other/nested/main.cjs",
+            resolution_status: "not-found",
             resolved_path: null,
+          }),
+          evidence: expect.objectContaining({
+            location: expect.objectContaining({
+              available: true,
+              value: expect.objectContaining({
+                kind: "source-range",
+                source: "b/main.mjs",
+              }),
+            }),
           }),
         }),
       ]),
     );
-  if (loader.endsWith("alias") && !inert && !loader.includes("module alias"))
+  if (loader === "pattern alias")
     expect(graph.edges).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
           relation: "imports",
           properties: expect.objectContaining({
-            specifier: loader === "pattern alias" ? "#window/window" : "#entry",
+            kind: "require",
+            specifier: "#window/window",
+            resolution_status: "resolved",
+            resolved_path: "b/proxy/window.cjs",
+          }),
+        }),
+      ]),
+    );
+  else if (
+    loader.endsWith("alias") &&
+    !inert &&
+    !loader.includes("module alias")
+  )
+    expect(graph.edges).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          relation: "imports",
+          properties: expect.objectContaining({
+            specifier: "#entry",
             resolution_status: "unavailable",
           }),
         }),
@@ -398,4 +434,23 @@ export const assertCompetingLoaderOwnership = async (
       )
       .map(({ properties }) => properties.resolved_path),
   ).toEqual(target === null ? [] : [target]);
+};
+
+export const assertCompetingLoaderOwnership = async (
+  loader: string,
+  cli: TestCli,
+): Promise<void> => {
+  const root = await writeCompetingLoaderFixture(loader);
+  const { graph } = await analyzeJavaScriptDirectory("stdio MCP", cli, root);
+  expectCompetingLoaderGraph(loader, graph);
+};
+
+export const assertCompetingLoaderCliParity = async (
+  loader: string,
+  cli: TestCli,
+): Promise<void> => {
+  const root = await writeCompetingLoaderFixture(loader);
+  const mcp = await analyzeJavaScriptDirectory("stdio MCP", cli, root);
+  const compiled = await analyzeJavaScriptDirectory("CLI", cli, root);
+  expect(compiled).toEqual(mcp);
 };

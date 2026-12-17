@@ -2,6 +2,7 @@ import { z } from "zod";
 import {
   inspectRustBinaryInputSchema,
   rustPackageSchema,
+  rustPackageFeaturesSchema,
   rustAuditableMetadataSchema,
 } from "./rustBinary.js";
 
@@ -32,7 +33,6 @@ const edges = z.strictObject({
   fields: z.array(edgeSchema.keyof()).optional(),
 });
 
-/** Filters intersect; empty arrays select none and offsets count matching rows. */
 export const rustBinarySelectionSchema = z.discriminatedUnion("collection", [
   packages,
   edges,
@@ -44,7 +44,12 @@ export const rustBinaryViewRequestSchema = z.discriminatedUnion("collection", [
 export const rustBinaryViewPageSchema = z.discriminatedUnion("collection", [
   z.strictObject({
     collection: z.literal("packages"),
-    rows: z.array(rustPackageSchema.partial().extend({ index })),
+    rows: z.array(
+      rustPackageSchema.partial().extend({
+        features: rustPackageFeaturesSchema.optional(),
+        index,
+      }),
+    ),
   }),
   z.strictObject({
     collection: z.literal("edges"),
@@ -52,7 +57,6 @@ export const rustBinaryViewPageSchema = z.discriminatedUnion("collection", [
   }),
 ]);
 
-/** Delivery choices never enter the file-reader port or change original Evidence identity. */
 export const inspectRustBinaryRequestSchema = inspectRustBinaryInputSchema
   .extend({
     detail: z.enum(["complete", "summary"]).optional(),

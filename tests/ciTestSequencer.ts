@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { BaseSequencer, type TestSpecification } from "vitest/node";
 import { z } from "zod";
@@ -60,63 +60,41 @@ export async function readTestDurations(
   }
 }
 
-/**
- * Case counts from the competing-loader file before it was split: 54 cases
- * stayed in the original file and 46 moved into each of the three new files.
- * History that still names only the original path is that combined cost.
- */
-const LOADER_HISTORY_SOURCE =
-  "tests/acceptance/applications/javascriptLiteralPercentPaths.test.ts";
-const LOADER_HISTORY_PARTS = [
-  "tests/acceptance/applications/javascriptLiteralLoaderOwnershipEarly.test.ts",
-  "tests/acceptance/applications/javascriptLiteralLoaderOwnershipMiddle.test.ts",
-  "tests/acceptance/applications/javascriptLiteralLoaderOwnershipLate.test.ts",
-] as const;
-const LOADER_HISTORY_REMAINDER_CASES = 54;
-const LOADER_HISTORY_PART_CASES = 46;
-const LOADER_HISTORY_CASES =
-  LOADER_HISTORY_REMAINDER_CASES +
-  LOADER_HISTORY_PART_CASES * LOADER_HISTORY_PARTS.length;
+function medianDuration(values: number[]): number {
+  values.sort((left, right) => left - right);
+  const lower = values[Math.floor((values.length - 1) / 2)]!;
+  return lower + (values[Math.floor(values.length / 2)]! - lower) / 2;
+}
 
-/**
- * Give the split loader files a share of the pre-split duration. Once history
- * records any of the new paths, their published durations stand.
- */
-export function seedSplitLoaderDurations(
-  durations: ReadonlyMap<string, number>,
-): Map<string, number> {
-  const combined = durations.get(LOADER_HISTORY_SOURCE);
-  if (
-    combined === undefined ||
-    LOADER_HISTORY_PARTS.some((path) => durations.has(path))
-  )
-    return new Map(durations);
-  const seeded = new Map(durations);
-  seeded.set(
-    LOADER_HISTORY_SOURCE,
-    (combined * LOADER_HISTORY_REMAINDER_CASES) / LOADER_HISTORY_CASES,
+export async function readTestHistory(
+  directory: string,
+  root: string,
+): Promise<Map<string, number> | undefined> {
+  const reports = await Promise.all(
+    ["", "previous-2", "previous-3"].map((slot) =>
+      readTestDurations(join(directory, slot, "test-results.json"), root),
+    ),
   );
-  for (const path of LOADER_HISTORY_PARTS)
-    seeded.set(
-      path,
-      (combined * LOADER_HISTORY_PART_CASES) / LOADER_HISTORY_CASES,
-    );
-  return seeded;
+  const samples = new Map<string, number[]>();
+  for (const report of reports) {
+    if (!report) continue;
+    for (const [path, duration] of report) {
+      const values = samples.get(path);
+      if (values) values.push(duration);
+      else samples.set(path, [duration]);
+    }
+  }
+  if (!samples.size) return undefined;
+  return new Map(
+    Array.from(samples, ([path, values]) => [path, medianDuration(values)]),
+  );
 }
 
 type TimedItem<T> = {
   item: T;
   key: string;
   duration: number | undefined;
-  /**
-   * Workers for this file's sequence group. The file still occupies one worker
-   * for its full duration; the other lanes only overlap its peers.
-   */
   laneWidth?: number;
-  /**
-   * Vitest sequence group. Groups run from lowest to highest, so a later group
-   * adds its own makespan instead of overlapping an earlier one.
-   */
   groupOrder?: number;
 };
 
@@ -150,7 +128,6 @@ const wallOf = (phases: ReadonlyMap<number, Phase>): number => {
   return wall;
 };
 
-/** Place one whole file on the least-loaded lane of its sequence group. */
 const place = <T>(
   phases: ReadonlyMap<number, Phase>,
   entry: TimedItem<T>,
@@ -173,11 +150,6 @@ const place = <T>(
   return next;
 };
 
-/**
- * Wall time of one shard. Each file keeps its full duration on one worker.
- * Files overlap only inside a sequence group, up to that group's lane width,
- * and later groups run after earlier ones.
- */
 export function scheduleWall<T>(
   items: readonly TimedItem<T>[],
   unknownMs: number,
@@ -195,19 +167,17 @@ export function scheduleWall<T>(
   );
 }
 
-/** Distribute the longest files first, retaining every discovered specification. */
 export function allocateByDuration<T>(
   items: readonly TimedItem<T>[],
   shardCount: number,
 ): T[][] | undefined {
   if (!Number.isInteger(shardCount) || shardCount < 1)
     throw new RangeError("shardCount must be a positive integer");
-  const known = items
-    .flatMap(({ duration }) => (duration === undefined ? [] : [duration]))
-    .sort((left, right) => left - right);
+  const known = items.flatMap(({ duration }) =>
+    duration === undefined ? [] : [duration],
+  );
   if (!known.length) return undefined;
-  const lower = known[Math.floor((known.length - 1) / 2)]!;
-  const median = lower + (known[Math.floor(known.length / 2)]! - lower) / 2;
+  const median = medianDuration(known);
   const ordered = items.toSorted(
     (left, right) =>
       durationOf(right, median) - durationOf(left, median) ||
@@ -225,7 +195,10 @@ export function allocateByDuration<T>(
     for (const candidate of shards.slice(1)) {
       const phases = place(candidate.phases, entry, duration);
       const wall = wallOf(phases);
-      if (wall < chosenWall) {
+      if (
+        wall < chosenWall ||
+        (wall === chosenWall && candidate.items.length < chosen.items.length)
+      ) {
         chosen = candidate;
         chosenPhases = phases;
         chosenWall = wall;
@@ -241,13 +214,12 @@ export class CiTestSequencer extends BaseSequencer {
   override async shard(
     files: TestSpecification[],
   ): Promise<TestSpecification[]> {
-    const historyPath = process.env.REA_CI_TEST_HISTORY;
+    const historyDirectory = process.env.REA_CI_TEST_HISTORY_DIRECTORY;
     const shard = this.ctx.config.shard;
-    if (!historyPath || !shard) return super.shard(files);
+    if (!historyDirectory || !shard) return super.shard(files);
     const root = this.ctx.config.root;
-    const recorded = await readTestDurations(historyPath, root);
-    if (!recorded) return super.shard(files);
-    const durations = seedSplitLoaderDurations(recorded);
+    const durations = await readTestHistory(historyDirectory, root);
+    if (!durations) return super.shard(files);
 
     const weighted = files.map((item) => {
       const path = relative(root, resolve(root, item.moduleId))

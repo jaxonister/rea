@@ -1,4 +1,5 @@
 import * as t from "@babel/types";
+import { semanticMemberWriteSources } from "./javascriptSemanticEffectLog.js";
 
 import {
   semanticStaticPropertyKey,
@@ -20,7 +21,6 @@ import {
   type SemanticCapturedSelection,
 } from "./javascriptSemanticProjectedSources.js";
 import { createSemanticReturnedReferences } from "./javascriptSemanticReturnedReferences.js";
-import { SEMANTIC_ALIAS_SELECTION_LIMIT } from "./javascriptSemanticResourceLimits.js";
 import {
   resolveSemanticBindingState,
   type JavaScriptSemanticAnalysisState,
@@ -31,6 +31,7 @@ import { assignmentValueSources } from "./javascriptSemanticRequireOrigin.js";
 import { semanticRuntimeExportValueSources } from "./javascriptModuleDeclaration.js";
 import {
   commonJsRuntimeExportValues,
+  commonJsExportApplicability,
   indexCommonJsExportReceiversSteps,
   type CommonJsExportReceiverEffect,
   type CommonJsExportSite,
@@ -93,10 +94,8 @@ export const createSemanticElectronAppPathChangeQuery = (
     let widened = false;
     const enqueue = (candidate: Candidate): void => {
       const node = unwrapJavaScriptExpression(candidate.node).node;
-      // Close the finite source graph after the precise context budget is
-      // exhausted. Widening alone is never evidence of an Electron origin.
-      if (!widened && scheduled >= SEMANTIC_ALIAS_SELECTION_LIMIT) {
-        state.valueResourceLimits.add("alias-selections");
+      if (!widened && scheduled >= state.precision.alias_selections) {
+        state.observations.valueResourceLimits.add("alias-selections");
         widened = true;
       }
       if (widened)
@@ -165,9 +164,6 @@ export const createSemanticElectronAppPathChangeQuery = (
               current.readAt ?? node,
               current.capturedSelections,
             );
-      // Ordinary aliases are followed below with shared source selections.
-      // Re-evaluating their whole-binding provenance at every DAG node would
-      // repeat that graph merely to obtain a concrete identity we do not need.
       const exported =
         !t.isIdentifier(node) ||
         binding?.directOrigins.length ||
@@ -183,9 +179,6 @@ export const createSemanticElectronAppPathChangeQuery = (
         (exported.length === 0 ||
           (exported.length === 1 && exported[0] === "app"))
       ) {
-        // Publishing the app (or its namespace) lets an importer select the
-        // setter. Re-enter the same projected-source proof so a definite local
-        // method replacement still suppresses that native alternative.
         enqueue({
           ...current,
           path: exported.length === 0 ? ["app", "setAppPath"] : ["setAppPath"],
@@ -193,9 +186,6 @@ export const createSemanticElectronAppPathChangeQuery = (
       }
       if (
         exported !== undefined &&
-        // The retained app identity alone cannot prove its selected method
-        // survived an own write. Conditional or unknown writes keep the native
-        // alternative; a definite replacement follows its selected RHS below.
         selected?.retainsOrigin !== false &&
         (path === undefined
           ? exported.length === 0 ||
@@ -242,11 +232,10 @@ export const createSemanticElectronAppPathChangeQuery = (
                     : [...source.projection, ...path],
               });
             }
-          for (const effect of binding.memberWrites)
-            for (const source of effect.assignedSources ?? []) {
-              if (semanticReferenceSourcesInactive(source, state)) continue;
-              enqueue({ ...current, node: source.node, path: undefined });
-            }
+          for (const source of semanticMemberWriteSources(binding)) {
+            if (semanticReferenceSourcesInactive(source, state)) continue;
+            enqueue({ ...current, node: source.node, path: undefined });
+          }
           continue;
         }
         for (const source of sources)
@@ -312,7 +301,7 @@ export const createSemanticElectronAppPathChangeQuery = (
         for (const choice of semanticAliasSelectionChoices(key!)) {
           const sources = t.isObjectExpression(node)
             ? semanticObjectPropertyReferences(node, [choice], state)
-            : semanticArrayPropertyReferences(node, [choice]);
+            : semanticArrayPropertyReferences(node, [choice], state);
           for (const source of sources)
             if (
               !source.inherited ||
@@ -359,20 +348,24 @@ export const createSemanticElectronAppPathChangeQuery = (
       return true;
     const exported = commonJsRuntimeExportValues(node, state);
     if (
-      !exported.some(({ value }) => value !== null) ||
+      !exported.some(
+        ({ value, iterationSource }) =>
+          value !== null || iterationSource !== undefined,
+      ) ||
       (!t.isAssignmentExpression(node) && !t.isCallExpression(node))
     )
       return false;
-    commonJsReceivers ??= completeSemanticSteps(
+    const receivers = (commonJsReceivers ??= completeSemanticSteps(
       indexCommonJsExportReceiversSteps(state),
-    );
-    return (
-      commonJsReceivers.get(node) !== "detached" &&
-      exported.some(
-        ({ value, projection, ownEnumerable }) =>
-          value !== null &&
-          possiblePath(value, true, projection, ownEnumerable),
-      )
+    ));
+    return exported.some(
+      ({ exportedName, value, projection, ownEnumerable, iterationSource }) =>
+        commonJsExportApplicability(receivers.get(node), exportedName) !==
+          "detached" &&
+        (value !== null
+          ? possiblePath(value, true, projection, ownEnumerable)
+          : iterationSource !== undefined &&
+            possiblePath(iterationSource, true)),
     );
   };
 };
